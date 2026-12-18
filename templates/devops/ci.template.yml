@@ -1,0 +1,375 @@
+
+# ============================================================
+# Dev Studio — Continuous Integration Template
+# Software Development & Engineering
+#
+# Founded by André Ventura · Since 2026
+# ============================================================
+
+# Copy this file to:
+# .github/workflows/ci.yml
+#
+# Adapt package scripts, runtime versions, environment
+# variables and artifact paths to the target project.
+
+name: Continuous Integration
+
+run-name: CI - ${{ github.ref_name }} - ${{ github.actor }}
+
+# ------------------------------------------------------------
+# Workflow Triggers
+# ------------------------------------------------------------
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+
+  pull_request:
+    branches:
+      - main
+      - develop
+
+  workflow_dispatch:
+
+# ------------------------------------------------------------
+# Security and Execution Settings
+# ------------------------------------------------------------
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "24"
+  CI: "true"
+
+# ------------------------------------------------------------
+# Jobs
+# ------------------------------------------------------------
+
+jobs:
+
+  # ==========================================================
+  # Frontend Quality
+  # ==========================================================
+
+  frontend-quality:
+
+    name: Frontend Quality
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate formatting
+        run: npm run format:check
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Run type checking
+        run: npm run typecheck
+
+      - name: Run unit and component tests
+        run: npm run test:unit
+
+      - name: Validate code coverage
+        run: npm run test:coverage
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Upload frontend coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage
+          path: frontend/coverage/
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ==========================================================
+  # Backend Quality
+  # ==========================================================
+
+  backend-quality:
+
+    name: Backend Quality
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        working-directory: backend
+
+    env:
+      NODE_ENV: test
+      PORT: "3000"
+      DATABASE_URL: postgresql://devstudio_test:test_password@localhost:5432/devstudio_test
+      JWT_SECRET: ci-test-secret-not-for-production-123456789
+
+    services:
+
+      postgres:
+
+        image: postgres:17-alpine
+
+        env:
+          POSTGRES_USER: devstudio_test
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: devstudio_test
+
+        ports:
+          - 5432:5432
+
+        options: >-
+          --health-cmd "pg_isready -U devstudio_test -d devstudio_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm exec -- prisma generate
+
+      - name: Validate formatting
+        run: npm run format:check
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Run type checking
+        run: npm run typecheck
+
+      - name: Apply database migrations
+        run: npm exec -- prisma migrate deploy
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Run integration tests
+        run: npm run test:integration
+
+      - name: Validate code coverage
+        run: npm run test:coverage
+
+      - name: Build backend
+        run: npm run build
+
+      - name: Upload backend coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: backend/coverage/
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ==========================================================
+  # Container and System Validation
+  # ==========================================================
+
+  system-validation:
+
+    name: Container and System Validation
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 30
+
+    needs:
+      - frontend-quality
+      - backend-quality
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install root test dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Configure isolated test environment
+        run: |
+          cp .env.example .env
+
+          cat >> .env <<'EOF'
+          COMPOSE_PROJECT_NAME=devstudio-ci
+          POSTGRES_DB=devstudio_test
+          POSTGRES_USER=devstudio_test
+          POSTGRES_PASSWORD=test_password
+          DATABASE_URL=postgresql://devstudio_test:test_password@postgres:5432/devstudio_test
+          JWT_SECRET=ci-test-secret-not-for-production-123456789
+          APP_ENV=test
+          EOF
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build container images
+        run: docker compose build
+
+      - name: Start application services
+        run: docker compose up -d --wait --wait-timeout 180
+
+      - name: Display container status
+        run: docker compose ps
+
+      - name: Validate backend liveness
+        run: |
+          curl --fail --silent --show-error \
+            http://localhost:3000/health/live
+
+      - name: Validate backend readiness
+        run: |
+          curl --fail --silent --show-error \
+            http://localhost:3000/health/ready
+
+      - name: Validate frontend availability
+        run: |
+          curl --fail --silent --show-error \
+            http://localhost:8080/
+
+      - name: Run environment tests
+        run: npm run test:environment
+
+      - name: Run end-to-end tests
+        env:
+          PLAYWRIGHT_BASE_URL: http://localhost:8080
+        run: npm run test:e2e
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: system-test-results
+          path: test-results/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Display container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop and remove test containers
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+  # ==========================================================
+  # Final Quality Gate
+  # ==========================================================
+
+  quality-gate:
+
+    name: Quality Gate
+
+    runs-on: ubuntu-latest
+
+    if: always()
+
+    needs:
+      - frontend-quality
+      - backend-quality
+      - system-validation
+
+    steps:
+
+      - name: Evaluate quality gates
+        env:
+          FRONTEND_RESULT: ${{ needs.frontend-quality.result }}
+          BACKEND_RESULT: ${{ needs.backend-quality.result }}
+          SYSTEM_RESULT: ${{ needs.system-validation.result }}
+
+        run: |
+          echo "Frontend: $FRONTEND_RESULT"
+          echo "Backend: $BACKEND_RESULT"
+          echo "System: $SYSTEM_RESULT"
+
+          if [[ "$FRONTEND_RESULT" != "success" ||
+                "$BACKEND_RESULT" != "success" ||
+                "$SYSTEM_RESULT" != "success" ]]; then
+
+            echo "One or more quality gates failed."
+            exit 1
+          fi
+
+          echo "All required quality gates passed."
+
+      - name: Generate workflow summary
+        if: always()
+        env:
+          FRONTEND_RESULT: ${{ needs.frontend-quality.result }}
+          BACKEND_RESULT: ${{ needs.backend-quality.result }}
+          SYSTEM_RESULT: ${{ needs.system-validation.result }}
+
+        run: |
+          {
+            echo "## Dev Studio — CI Report"
+            echo ""
+            echo "| Quality Gate | Result |"
+            echo "|---|---|"
+            echo "| Frontend | $FRONTEND_RESULT |"
+            echo "| Backend | $BACKEND_RESULT |"
+            echo "| System | $SYSTEM_RESULT |"
+            echo ""
+            echo "Commit: $GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
