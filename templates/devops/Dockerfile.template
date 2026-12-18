@@ -1,0 +1,234 @@
+
+# syntax=docker/dockerfile:1
+
+# ============================================================
+# Dev Studio — Multi-Stage Dockerfile Template
+# Software Development & Engineering
+#
+# Founded by André Ventura · Since 2026
+# ============================================================
+
+# Copy this file to:
+# Dockerfile
+#
+# Build targets:
+# - frontend-runtime
+# - backend-runtime
+# - backend-migrate
+#
+# Build context must be the project root.
+
+# ------------------------------------------------------------
+# Base Images
+# ------------------------------------------------------------
+
+ARG NODE_VERSION=24
+ARG NGINX_VERSION=stable-alpine
+
+# ============================================================
+# FRONTEND
+# ============================================================
+
+# ------------------------------------------------------------
+# Frontend Dependencies
+# ------------------------------------------------------------
+
+FROM node:${NODE_VERSION}-alpine AS frontend-deps
+
+WORKDIR /app
+
+COPY frontend/package.json frontend/package-lock.json ./
+
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci
+
+# ------------------------------------------------------------
+# Frontend Build
+# ------------------------------------------------------------
+
+FROM frontend-deps AS frontend-build
+
+ARG VITE_API_URL=/api/v1
+
+ENV VITE_API_URL=${VITE_API_URL}
+
+COPY frontend/ ./
+
+RUN npm run build
+
+# ------------------------------------------------------------
+# Frontend Runtime
+# ------------------------------------------------------------
+
+FROM nginxinc/nginx-unprivileged:${NGINX_VERSION} AS frontend-runtime
+
+LABEL org.opencontainers.image.vendor="Dev Studio"
+LABEL org.opencontainers.image.title="Frontend Application"
+LABEL org.opencontainers.image.description="Dev Studio frontend runtime"
+
+COPY --from=frontend-build \
+    /app/dist \
+    /usr/share/nginx/html
+
+# Replace this configuration with a dedicated nginx.conf
+# when project-specific routing or security rules are needed.
+
+COPY <<'EOF' /etc/nginx/conf.d/default.conf
+server {
+    listen 8080;
+
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    server_tokens off;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header X-Frame-Options "DENY" always;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /api/ {
+        proxy_pass http://backend:3000;
+
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 60s;
+    }
+
+    location /assets/ {
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    location = /index.html {
+        expires -1;
+    }
+}
+EOF
+
+USER 101
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
+
+CMD ["nginx", "-g", "daemon off;"]
+
+# ============================================================
+# BACKEND
+# ============================================================
+
+# ------------------------------------------------------------
+# Backend Dependencies
+# ------------------------------------------------------------
+
+FROM node:${NODE_VERSION}-bookworm-slim AS backend-deps
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/package.json backend/package-lock.json ./
+
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci
+
+# ------------------------------------------------------------
+# Backend Build
+# ------------------------------------------------------------
+
+FROM backend-deps AS backend-build
+
+COPY backend/ ./
+
+# Non-sensitive placeholder used only during generation.
+# No real database credentials are required for the build.
+
+RUN DATABASE_URL=postgresql://build:build@localhost:5432/build \
+    npm exec -- prisma generate
+
+RUN npm run build
+
+# ------------------------------------------------------------
+# Database Migration Target
+# ------------------------------------------------------------
+
+FROM backend-build AS backend-migrate
+
+LABEL org.opencontainers.image.vendor="Dev Studio"
+LABEL org.opencontainers.image.title="Database Migration"
+
+ENV NODE_ENV=production
+
+USER node
+
+CMD ["./node_modules/.bin/prisma", "migrate", "deploy"]
+
+# ------------------------------------------------------------
+# Production Dependencies
+# ------------------------------------------------------------
+
+FROM backend-build AS backend-production
+
+RUN npm prune --omit=dev
+
+# ------------------------------------------------------------
+# Backend Runtime
+# ------------------------------------------------------------
+
+FROM node:${NODE_VERSION}-bookworm-slim AS backend-runtime
+
+LABEL org.opencontainers.image.vendor="Dev Studio"
+LABEL org.opencontainers.image.title="Backend Application"
+LABEL org.opencontainers.image.description="Dev Studio backend runtime"
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=3000
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=backend-production --chown=node:node \
+    /app/package.json \
+    ./package.json
+
+COPY --from=backend-production --chown=node:node \
+    /app/node_modules \
+    ./node_modules
+
+COPY --from=backend-build --chown=node:node \
+    /app/dist \
+    ./dist
+
+USER node
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:3000/health/live').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+STOPSIGNAL SIGTERM
+
+CMD ["node", "dist/main.js"]
